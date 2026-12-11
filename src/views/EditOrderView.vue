@@ -1,23 +1,56 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { storeToRefs } from 'pinia'
+import { computed, ref, watch } from 'vue'
+import { useQuery, useQueryCache } from '@pinia/colada'
 import { useRoute, useRouter } from 'vue-router'
-import { axiosInstance, type Client, type Product, type UpsertOrderRequest, type UpsertOrderItemRequest } from '@/main.ts'
-import { useClientStore } from '@/stores/clientStore.ts'
-import { useProductStore } from '@/stores/productStore.ts'
+import {
+  axiosInstance,
+  extractErrorMessage,
+  formatLocalDate,
+  parseIsoDate,
+  type Client,
+  type OrderRecord,
+  type OrderRecordDto,
+  OrderStatus,
+  type Product,
+  recommendedPrice,
+  type UpsertOrderItemRequest,
+  type UpsertOrderRecordRequest,
+} from '@/main.ts'
+import { useAdminStore } from '@/stores/adminStore'
 import OrderFormComponent from '@/components/OrderFormComponent.vue'
+import ProgressSpinner from 'primevue/progressspinner'
 
 const route = useRoute()
 const router = useRouter()
+const queryCache = useQueryCache()
+const adminStore = useAdminStore()
 
-// route param id
 const orderId = ref<number>(Number(route.params.id))
 
-// Stores
-const clientStore = useClientStore()
-const productStore = useProductStore()
-const { clients } = storeToRefs(clientStore)
-const { products } = storeToRefs(productStore)
+// Queries
+const { data: clients, isLoading: isClientsLoading } = useQuery({
+  key: ['clients'],
+  query: () => axiosInstance.get('clients').then((res) => res.data as Client[]),
+})
+
+const { data: productsData, isLoading: isProductsLoading } = useQuery({
+  key: ['products'],
+  query: async () => {
+    const response = await axiosInstance.get('products')
+    const obj = response.data as Record<string, Product[]>
+    return new Map(Object.entries(obj))
+  },
+})
+
+const { data: orderData, isLoading: isOrderLoading } = useQuery({
+  key: () => ['orders', orderId.value],
+  query: () =>
+    axiosInstance.get(`orders/${orderId.value}`).then((res) => res.data as OrderRecordDto),
+})
+
+const isLoading = computed(
+  () => isClientsLoading.value || isProductsLoading.value || isOrderLoading.value,
+)
 
 // Local UI state
 const selectedClient = ref<Client | null>(null)
@@ -25,11 +58,12 @@ const orderDate = ref<Date>(new Date())
 const deliveryDate = ref<Date | null>(null)
 const saving = ref(false)
 const confirming = ref(false)
+const sending = ref(false)
 const cancelling = ref(false)
-const showTable = ref(false)
+const showTable = ref(true)
 
 // Flags from backend
-const status = ref('NEW')
+const status = ref<OrderStatus>(OrderStatus.OPEN)
 
 // Notifications
 const showErrorNotification = ref(false)
@@ -38,107 +72,181 @@ const showSuccessNotification = ref(false)
 const successNotificationMessage = ref('')
 
 // Existing order id (for buttons and title)
-const createdOrderId = ref<number | null>(null)
+const createdOrderId = ref<number | undefined>(undefined)
 
-// Editable model per product (quantity and price override)
-interface ProductEdit extends Product { quantity?: number; priceOverride?: number }
-const editableProducts = ref<ProductEdit[]>([])
+// Editable model grouped by category
+const editableProducts = ref<Map<string, Product[]>>(new Map())
+const productsHydrated = ref(false)
 
-// Incoming order DTO based on example
-interface IncomingOrderItemDTO {
-  id: number
-  amount?: number
-  quantity?: number
-  price: number
-  product: Product
-}
-interface IncomingOrderDTO {
-  id: number
-  orderDate: string
-  deliveryDate: string
-  status: string
-  orderItemList: IncomingOrderItemDTO[]
-  clientId: number
-  clientName: string
-}
-
-onMounted(async () => {
-  // fetch clients if needed
-  showTable.value = false;
-  try {
-    if (!clients.value) {
-      const resp = await axiosInstance.get('clients')
-      clients.value = resp.data as Client[]
+watch(
+  [productsData, orderData, clients],
+  ([newProducts, newOrder]) => {
+    if (newProducts && !productsHydrated.value) {
+      const grouped = new Map<string, Product[]>()
+      for (const [category, products] of newProducts.entries()) {
+        grouped.set(
+          category,
+          products.map((product) => ({
+            ...product,
+            quantity: 0,
+            priceOverride: recommendedPrice(product),
+            orderItemId: -1,
+          })),
+        )
+      }
+      editableProducts.value = grouped
+      productsHydrated.value = true
     }
-  } catch (e) {
-    clients.value = clients.value ?? []
-    console.warn('[EditOrderView] Failed to fetch clients:', e)
-  }
 
-  // fetch products if needed
-  try {
-    if (!products.value) {
-      const resp = await axiosInstance.get('products')
-      const obj = resp.data as Record<string, Product[]>
-      products.value = new Map(Object.entries(obj))
-    }
-  } catch (e) {
-    console.warn('[EditOrderView] Failed to fetch products:', e)
-    products.value = products.value ?? new Map<string, Product[]>()
-  }
+    if (newOrder && productsHydrated.value) {
+      createdOrderId.value = newOrder.id ?? undefined
+      status.value = newOrder.status || OrderStatus.OPEN
+      orderDate.value = parseIsoDate(newOrder.orderDate) ?? new Date()
+      deliveryDate.value = parseIsoDate(newOrder.deliveryDate)
 
-  // fetch order by id
-  await loadOrder()
+      if (clients.value) {
+        selectedClient.value = clients.value.find((c) => c.id === newOrder.clientId) ?? null
+      }
 
-  // Initialize editable list once products are available
-  rebuildEditableProducts()
-  // Apply order quantities and prices onto editable list
-  applyOrderToEditable()
-  showTable.value = true;
-})
-
-watch(products, () => {
-  rebuildEditableProducts()
-  applyOrderToEditable()
-})
-
-function rebuildEditableProducts() {
-  const list: ProductEdit[] = []
-  if (products.value) {
-    for (const [, arr] of products.value.entries()) {
-      for (const p of arr) {
-        list.push({ ...p })
+      if (newOrder.orderItemList) {
+        for (const it of newOrder.orderItemList) {
+          const pid = it.product?.id
+          if (pid == null) continue
+          const target = Array.from(editableProducts.value.values())
+            .flat()
+            .find((p) => p.id === pid)
+          if (target) {
+            target.quantity = it.quantity
+            target.priceOverride = it.price
+            target.orderItemId = it.id
+          }
+        }
       }
     }
-  }
-  editableProducts.value = list
+  },
+  { immediate: true },
+)
+
+const allEditableProducts = computed(() => Array.from(editableProducts.value.values()).flat())
+
+const selectedItems = computed(() =>
+  allEditableProducts.value.filter((p) => (p.quantity ?? 0) > 0 || (p.orderItemId ?? -1) > 0),
+)
+
+function validate(): string | null {
+  if (!selectedClient.value) return 'Wybierz klienta.'
+  if (!deliveryDate.value) return 'Wybierz datę dostawy.'
+  if (selectedItems.value.length === 0) return 'Dodaj przynajmniej jeden produkt z ilością > 0.'
+  const invalidQty = selectedItems.value.find(
+    (p) => isNaN(Number(p.quantity)) || Number(p.quantity) < 0,
+  )
+  if (invalidQty) return 'Nieprawidłowa ilość dla co najmniej jednego produktu.'
+  const invalidPrice = selectedItems.value.find(
+    (p) =>
+      p.priceOverride !== undefined &&
+      (isNaN(Number(p.priceOverride)) || Number(p.priceOverride) < 0),
+  )
+  if (invalidPrice) return 'Nieprawidłowa cena dla co najmniej jednego produktu.'
+  return null
 }
 
-// category entries as Map
-const categoryEntries = ref<Map<string, ProductEdit[]>>(new Map())
-
-watch([products, editableProducts], () => {
-  const map = new Map<string, ProductEdit[]>()
-  if (products.value) {
-    for (const [cat, arr] of products.value.entries()) {
-      map.set(cat, arr.map(p => {
-        const ep = editableProducts.value.find(x => x.id === p.id)
-        return ep ? ep : { ...p }
-      }))
-    }
+function buildEditPayload(): UpsertOrderRecordRequest {
+  const items: UpsertOrderItemRequest[] = selectedItems.value.map((p) => ({
+    productId: p.id as number,
+    orderItemId: p.orderItemId ?? -1,
+    quantity: Number(p.quantity ?? 0),
+    price: Number(p.priceOverride ?? recommendedPrice(p)),
+  }))
+  return {
+    clientId: selectedClient.value!.id as number,
+    deliveryDate: formatLocalDate(deliveryDate.value),
+    orderItemList: items,
   }
-  categoryEntries.value = map
-}, { immediate: true })
+}
 
-const selectedItems = computed(() => editableProducts.value.filter(p => (p.quantity ?? 0) > 0))
+async function onSave() {
+  if (!adminStore.canEditOrder) return
+  const err = validate()
+  if (err) {
+    showError(err)
+    return
+  }
+  saving.value = true
+  try {
+    const payload = buildEditPayload()
+    await axiosInstance.put(`orders/${createdOrderId.value ?? orderId.value}`, payload)
+    queryCache.invalidateQueries({ key: ['orders'] })
+    queryCache.invalidateQueries({ key: ['orders', orderId.value] })
+    queryCache.invalidateQueries({ key: ['products'] })
+    showSuccess('Zamówienie zaktualizowane.')
+  } catch (e: unknown) {
+    console.error(e)
+    showError(extractErrorMessage(e, 'Nie udało się zaktualizować zamówienia.'))
+  } finally {
+    saving.value = false
+  }
+}
 
-const orderTotal = computed(() => {
-  return selectedItems.value.reduce((sum, p) => {
-    const unitPrice = typeof p.priceOverride === 'number' && p.priceOverride >= 0 ? p.priceOverride : p.price
-    const qty = Number(p.quantity ?? 0)
-    return sum + unitPrice * qty
-  }, 0)
-})
+async function onConfirm() {
+  if (!adminStore.canConfirmOrder || !createdOrderId.value) return
+  confirming.value = true
+  try {
+    const resp = await axiosInstance.put<OrderRecord>(
+      `orders/${createdOrderId.value}/confirm-order`,
+    )
+    status.value = resp.data?.status ?? OrderStatus.CONFIRMED
+    queryCache.invalidateQueries({ key: ['orders'] })
+    queryCache.invalidateQueries({ key: ['orders', orderId.value] })
+    queryCache.invalidateQueries({ key: ['products'] })
+    showSuccess('Zamówienie potwierdzone.')
+  } catch (e: unknown) {
+    console.error(e)
+    showError(extractErrorMessage(e, 'Nie udało się potwierdzić zamówienia.'))
+  } finally {
+    confirming.value = false
+  }
+}
+
+async function onSendOrder() {
+  if (!adminStore.canSendOrder || !createdOrderId.value) return
+  sending.value = true
+  try {
+    const resp = await axiosInstance.put<OrderRecord>(`orders/${createdOrderId.value}/send-order`)
+    status.value = resp.data?.status ?? OrderStatus.DELIVERED
+    queryCache.invalidateQueries({ key: ['orders'] })
+    queryCache.invalidateQueries({ key: ['orders', orderId.value] })
+    showSuccess('Zamówienie oznaczone jako dostarczone.')
+  } catch (e: unknown) {
+    console.error(e)
+    showError(extractErrorMessage(e, 'Nie udało się wysłać zamówienia.'))
+  } finally {
+    sending.value = false
+  }
+}
+
+async function onCancelOrder() {
+  if (!adminStore.canCancelOrder || !createdOrderId.value) return
+  cancelling.value = true
+  try {
+    const resp = await axiosInstance.put<OrderRecord>(
+      `orders/${createdOrderId.value}/cancel-order`,
+    )
+    status.value = resp.data?.status ?? OrderStatus.CANCELLED
+    queryCache.invalidateQueries({ key: ['orders'] })
+    queryCache.invalidateQueries({ key: ['orders', orderId.value] })
+    queryCache.invalidateQueries({ key: ['products'] })
+    showSuccess('Zamówienie anulowane.')
+  } catch (e: unknown) {
+    console.error(e)
+    showError(extractErrorMessage(e, 'Nie udało się anulować zamówienia.'))
+  } finally {
+    cancelling.value = false
+  }
+}
+
+function goBackToOrders() {
+  router.push({ name: 'orders' })
+}
 
 function showError(msg: string) {
   errorNotificationMessage.value = msg
@@ -151,146 +259,32 @@ function showSuccess(msg: string) {
   showSuccessNotification.value = true
   showErrorNotification.value = false
 }
-
-async function loadOrder() {
-  try {
-    const resp = await axiosInstance.get(`orders/${orderId.value}`)
-    const dto = resp.data as IncomingOrderDTO
-    console.log('[EditOrderView] Order loaded', dto)
-    createdOrderId.value = dto.id
-    status.value = dto.status
-    orderDate.value = new Date(dto.orderDate)
-    deliveryDate.value = dto.deliveryDate ? new Date(dto.deliveryDate) : null
-
-    // try set client if clients available
-    if (clients.value) {
-      const c = clients.value.find(c => c.id === dto.clientId)
-      selectedClient.value = c ?? null
-    }
-
-    // store items temporarily for later application
-    tempOrderItems.value = dto.orderItemList
-  } catch (e) {
-    console.error('[EditOrderView] Failed to load order', e)
-    showError('Nie udało się załadować zamówienia.')
-  }
-}
-
-const tempOrderItems = ref<IncomingOrderItemDTO[] | null>(null)
-
-function applyOrderToEditable() {
-  if (!tempOrderItems.value || editableProducts.value.length === 0) return
-  const items = tempOrderItems.value
-  for (const it of items) {
-    const pid = it.product?.id
-    if (pid == null) continue
-    const target = editableProducts.value.find(p => p.id === pid)
-    if (target) {
-      const qty = (typeof it.quantity === 'number') ? it.quantity : (typeof it.amount === 'number' ? it.amount : 0)
-      target.quantity = qty
-      target.priceOverride = it.price
-    }
-  }
-}
-
-function validate(): string | null {
-  if (!selectedClient.value) return 'Wybierz klienta.'
-  if (!deliveryDate.value) return 'Wybierz datę dostawy.'
-  if (selectedItems.value.length === 0) return 'Dodaj przynajmniej jeden produkt z ilością > 0.'
-  const invalidQty = selectedItems.value.find(p => isNaN(Number(p.quantity)) || Number(p.quantity) <= 0)
-  if (invalidQty) return 'Nieprawidłowa ilość dla co najmniej jednego produktu.'
-  const invalidPrice = selectedItems.value.find(p => p.priceOverride !== undefined && (isNaN(Number(p.priceOverride)) || Number(p.priceOverride) < 0))
-  if (invalidPrice) return 'Nieprawidłowa cena dla co najmniej jednego produktu.'
-  return null
-}
-
-function buildEditPayload(): UpsertOrderRequest {
-  const orderIdNum = createdOrderId.value ?? orderId.value
-  const items: UpsertOrderItemRequest[] = selectedItems.value.map(p => {
-    const unitPrice = typeof p.priceOverride === 'number' && p.priceOverride >= 0 ? p.priceOverride : p.price
-    return {
-      productId: p.id as number,
-      orderId: orderIdNum as number,
-      price: unitPrice,
-      quantity: Number(p.quantity ?? 0),
-    }
-  })
-  const order: UpsertOrderRequest =
-    {
-      clientId: (selectedClient.value!.id as number),
-      deliveryDate: deliveryDate.value as Date,
-      orderItemList: items,
-    }
-  console.log('[EditOrderView] Edit payload', order)
-  return order;
-}
-
-async function onSave() {
-  const err = validate()
-  if (err) {
-    showError(err)
-    return
-  }
-  saving.value = true
-  try {
-    const payload = buildEditPayload()
-    await axiosInstance.put(`orders/${createdOrderId.value ?? orderId.value}`, payload)
-    showSuccess('Zamówienie zaktualizowane.')
-  } catch (e) {
-    console.error(e)
-    showError('Nie udało się zaktualizować zamówienia.')
-  } finally {
-    saving.value = false
-  }
-}
-
-async function onConfirm() {
-  if (!createdOrderId.value) return
-  confirming.value = true
-  try {
-    await axiosInstance.post(`orders/${createdOrderId.value}/confirm`)
-    showSuccess('Zamówienie potwierdzone.')
-  } catch (e) {
-    console.error(e)
-    showError('Nie udało się potwierdzić zamówienia.')
-  } finally {
-    confirming.value = false
-  }
-}
-
-async function onCancelOrder() {
-  if (!createdOrderId.value) return
-  cancelling.value = true
-  try {
-    await axiosInstance.post(`orders/${createdOrderId.value}/cancel`)
-    showSuccess('Zamówienie anulowane.')
-  } catch (e) {
-    console.error(e)
-    showError('Nie udało się anulować zamówienia.')
-  } finally {
-    cancelling.value = false
-  }
-}
-
-function goBackToOrders() {
-  router.push({ name: 'orders' })
-}
 </script>
 
 <template>
   <div class="EditOrderView p-3">
+    <div v-if="isLoading" class="flex justify-center p-8">
+      <ProgressSpinner />
+    </div>
     <OrderFormComponent
-      titleNew="EDYCJA ZAMÓWIENIA"
-      titleWithIdPrefix="EDYCJA ZAMÓWIENIA NR"
+      v-else
+      :titleNew="adminStore.canEditOrder ? 'EDYCJA ZAMÓWIENIA' : 'SZCZEGÓŁY ZAMÓWIENIA'"
+      :titleWithIdPrefix="adminStore.canEditOrder ? 'EDYCJA ZAMÓWIENIA NR' : 'ZAMÓWIENIE NR'"
       :clients="clients || []"
-      :categoryEntries="categoryEntries"
       :createdOrderId="createdOrderId"
+      :status="status"
       :saving="saving"
       :confirming="confirming"
+      :sending="sending"
       :cancelling="cancelling"
       saveLabel="Zapisz zmiany"
-      :confirmDisabled="!createdOrderId || status === 'CONFIRMED' || status === 'CANCELLED'"
-      :cancelDisabled="!createdOrderId || status === 'CANCELLED'"
+      :canSave="adminStore.canEditOrder"
+      :canConfirm="adminStore.canConfirmOrder"
+      :canSend="adminStore.canSendOrder"
+      :canCancel="adminStore.canCancelOrder"
+      :confirmDisabled="!createdOrderId || status === OrderStatus.CONFIRMED || status === OrderStatus.DELIVERED || status === OrderStatus.CANCELLED"
+      :sendDisabled="!createdOrderId || status !== OrderStatus.CONFIRMED"
+      :cancelDisabled="!createdOrderId || status === OrderStatus.CANCELLED"
       :showErrorNotification="showErrorNotification"
       :errorNotificationMessage="errorNotificationMessage"
       :showSuccessNotification="showSuccessNotification"
@@ -302,6 +296,7 @@ function goBackToOrders() {
       v-model:showTable="showTable"
       @save="onSave"
       @confirm="onConfirm"
+      @sendOrder="onSendOrder"
       @cancelOrder="onCancelOrder"
       @back="goBackToOrders"
     />

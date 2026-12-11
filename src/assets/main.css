@@ -4,9 +4,26 @@
 @import 'primeicons/primeicons.css';
 
 #app {
+  width: 100%;
   margin: 0 auto;
-  padding: 2rem;
+  padding: 1rem;
   font-weight: normal;
+  box-sizing: border-box;
+}
+
+@media (min-width: 768px) {
+  #app {
+    padding: 2rem;
+  }
+}
+
+.p-datatable {
+  max-width: 100%;
+}
+
+.p-datatable-table-container {
+  overflow-x: auto;
+  max-width: 100%;
 }
 
 a,
@@ -21,5 +38,33 @@ a,
   a:hover {
     background-color: hsla(160, 100%, 37%, 0.2);
     border-radius: 5px;
+  }
+}
+
+@page {
+  size: A4 portrait;
+  margin: 12mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    min-height: auto !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  #app {
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+  }
+
+  .p-datatable-table-container {
+    overflow: visible !important;
   }
 }

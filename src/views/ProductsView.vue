@@ -1,28 +1,67 @@
 <script setup lang="ts">
-import { onMounted, ref, reactive, computed } from 'vue'
-import { useProductStore } from '@/stores/productStore.ts'
-import { storeToRefs } from 'pinia'
-import { axiosInstance, type Product } from '@/main.ts'
+import { ref, reactive, computed } from 'vue'
+import { useQuery, useMutation, useQueryCache } from '@pinia/colada'
+import { axiosInstance, extractErrorMessage, formatLocalDate, type Product } from '@/main.ts'
+import ProgressSpinner from 'primevue/progressspinner'
 
-const productStore = useProductStore()
-const { products } = storeToRefs(productStore)
+const queryCache = useQueryCache()
+const errorMessage = ref<string | null>(null)
 
-// track which rows are in edit mode
-const editingRows = ref<Product[] | undefined>(undefined)
-
-// keep a clone of original data to restore on cancel
-const clonedProducts = reactive<Record<number, Product>>({})
-
-onMounted(async () => {
-  const response = await axiosInstance.get('products')
-  // Backend returns an object (map-like) of category -> Product[]
-  const obj = response.data as Record<string, Product[]>
-  products.value = new Map(Object.entries(obj))
+const { data: productsData, isLoading } = useQuery({
+  key: ['products'],
+  query: async () => {
+    const response = await axiosInstance.get('products')
+    const obj = response.data as Record<string, Product[]>
+    return new Map(Object.entries(obj))
+  },
 })
+
+function serializeProduct(product: Product): Product {
+  return {
+    ...product,
+    purchaseDate: product.purchaseDate ? formatLocalDate(product.purchaseDate) : null,
+  }
+}
+
+const createMutation = useMutation({
+  mutation: (product: Product) => axiosInstance.post('products', serializeProduct(product)),
+  onSuccess: () => {
+    errorMessage.value = null
+    queryCache.invalidateQueries({ key: ['products'] })
+  },
+  onError: (e) => {
+    errorMessage.value = extractErrorMessage(e, 'Nie udało się utworzyć produktu.')
+  },
+})
+
+const updateMutation = useMutation({
+  mutation: (product: Product) =>
+    axiosInstance.put(`products/${product.id}`, serializeProduct(product)),
+  onSuccess: () => {
+    errorMessage.value = null
+    queryCache.invalidateQueries({ key: ['products'] })
+  },
+  onError: (e) => {
+    errorMessage.value = extractErrorMessage(e, 'Nie udało się zaktualizować produktu.')
+  },
+})
+
+const deleteBatchMutation = useMutation({
+  mutation: (ids: number[]) => axiosInstance.delete('products/bulk-delete', { data: ids }),
+  onSuccess: () => {
+    errorMessage.value = null
+    queryCache.invalidateQueries({ key: ['products'] })
+  },
+  onError: (e) => {
+    errorMessage.value = extractErrorMessage(e, 'Nie udało się usunąć zaznaczonych produktów.')
+  },
+})
+
+const editingRows = ref<Product[] | undefined>(undefined)
+const clonedProducts = reactive<Record<number, Product>>({})
 
 function onRowEditInit(event: any) {
   const data: Product = event.data
-  // clone original row by id
   if (data.id != null) {
     clonedProducts[data.id] = { ...data }
   }
@@ -31,62 +70,48 @@ function onRowEditInit(event: any) {
 function onRowEditCancelFor(categoryKey: string, event: any) {
   const data: Product = event.data
   const index: number = event.index
-  if (!products.value) return
-  const list = products.value.get(categoryKey)
+  if (!productsData.value) return
+  const list = productsData.value.get(categoryKey)
   if (!list) return
-  // restore original row state on cancel within this category list
   if (data.id != null && clonedProducts[data.id] && list) {
     list[index] = clonedProducts[data.id]
     delete clonedProducts[data.id]
   }
 }
 
-async function onRowEditSaveFor(categoryKey: string, event: any) {
+async function onRowEditSaveFor(_categoryKey: string, event: any) {
   const updated: Product = event.newData ?? event.data
-  if (products.value && typeof event.index === 'number') {
-    const list = products.value.get(categoryKey)
-    if (list) {
-      list[event.index] = updated
-    }
-  }
-  await saveProductPlaceholder(updated)
-  delete clonedProducts[updated.id]
-}
-
-async function saveProductPlaceholder(product: Product) {
-  // This is a placeholder that would send an update to the backend.
-  // Replace with real API call, for example:
-  // await axiosInstance.put(`products/${product.id}`, product)
-  console.log('[ProductsView] Saving product (placeholder):', product)
+  await updateMutation.mutateAsync(updated)
+  if (updated.id != null) delete clonedProducts[updated.id]
 }
 
 // -------- Create Product (Dialog) --------
 const createDialogVisible = ref(false)
+const newProductPurchaseDate = ref<Date | null>(new Date())
 
-// Model for a new product (without id)
-const newProduct = reactive<{
-  name: string
-  price: number
-  description: string
-  unit: string
-  category: string
-  inventoryQuantity: number
-}>({
+const newProduct = reactive<Product>({
   name: '',
-  price: 0,
   description: '',
+  inventoryQuantity: 0,
+  purchasePrice: 0,
+  margin: 0,
   unit: '',
   category: '',
-  inventoryQuantity: 0,
+  purchaseDate: formatLocalDate(new Date()),
+  isActive: true,
 })
 
 function resetNewProduct() {
   newProduct.name = ''
-  newProduct.price = 0
   newProduct.description = ''
+  newProduct.inventoryQuantity = 0
+  newProduct.purchasePrice = 0
+  newProduct.margin = 0
   newProduct.unit = ''
   newProduct.category = ''
-  newProduct.inventoryQuantity = 0
+  newProductPurchaseDate.value = new Date()
+  newProduct.purchaseDate = formatLocalDate(newProductPurchaseDate.value)
+  newProduct.isActive = true
 }
 
 function openCreateDialog() {
@@ -94,78 +119,22 @@ function openCreateDialog() {
   createDialogVisible.value = true
 }
 
-async function createProductPlaceholder(product: Product) {
-  // This is a placeholder that would send a create request to the backend.
-  // Replace with real API call, for example:
-  // await axiosInstance.post('products', product)
-  console.log('[ProductsView] Creating product (placeholder):', product)
-}
-
 async function onCreateProduct() {
-  // Create a temporary negative id for the newly added product
-  const tempId = -Date.now()
   const toCreate: Product = {
-    id: tempId,
-    name: newProduct.name,
-    price: newProduct.price,
-    description: newProduct.description,
-    unit: newProduct.unit,
-    category: newProduct.category,
-    inventoryQuantity: newProduct.inventoryQuantity,
+    ...newProduct,
+    purchaseDate: newProductPurchaseDate.value
+      ? formatLocalDate(newProductPurchaseDate.value)
+      : null,
   }
-
-  await createProductPlaceholder(toCreate)
-
-  // Optimistically add to local Map under its category
-  if (!products.value) {
-    products.value = new Map<string, Product[]>()
-  }
-  const current = products.value.get(toCreate.category) || []
-  current.push(toCreate)
-  products.value.set(toCreate.category, current)
+  await createMutation.mutateAsync(toCreate)
 
   createDialogVisible.value = false
   resetNewProduct()
-}
-async function deleteProductPlaceholder(product: Product) {
-  // This is a placeholder that would send a delete request to the backend.
-  // Replace with real API call, for example:
-  // await axiosInstance.delete(`products/${product.id}`)
-  console.log('[ProductsView] Deleting product (placeholder):', product)
-}
-
-function onDeleteProductFor(categoryKey: string, product: Product, index?: number) {
-  if (!products.value) return
-  const list = products.value.get(categoryKey)
-  if (!list) return
-  // Optimistically remove from category list
-  if (typeof index === 'number') {
-    list.splice(index, 1)
-  } else {
-    const idx = list.findIndex((p) => p.id === product.id)
-    if (idx !== -1) list.splice(idx, 1)
-  }
-  if (list.length === 0) {
-    products.value.delete(categoryKey)
-  } else {
-    products.value.set(categoryKey, list)
-  }
-  // Placeholder call
-  void deleteProductPlaceholder(product)
 }
 
 // -------- Multi-select Delete --------
 const selectedProducts = ref<Product[]>([])
 const deleteSelectedDialogVisible = ref(false)
-
-async function deleteProductsPlaceholder(list: Product[]) {
-  // Placeholder for batch delete request to the backend.
-  // Example real call:
-  // await axiosInstance.post('products/delete-batch', list.map(p => p.id))
-  console.log(list.map((p) => p.id))
-  console.log('[ProductsView] Deleting selected products (placeholder):', list);
-  await axiosInstance.post('products/delete-batch', list.map(p => p.id))
-}
 
 function openDeleteSelectedDialog() {
   deleteSelectedDialogVisible.value = true
@@ -176,36 +145,30 @@ function onCancelDeleteSelected() {
 }
 
 async function onConfirmDeleteSelected() {
-  if (!products.value || selectedProducts.value.length === 0) {
+  if (!productsData.value || selectedProducts.value.length === 0) {
     deleteSelectedDialogVisible.value = false
     return
   }
-  const idsToDelete = new Set(selectedProducts.value.map((p) => p.id))
-  // Filter each category list and drop empty categories
-  for (const [key, list] of products.value.entries()) {
-    const next = list.filter((p) => !idsToDelete.has(p.id))
-    if (next.length > 0) {
-      products.value.set(key, next)
-    } else {
-      products.value.delete(key)
-    }
+  const idsToDelete = selectedProducts.value
+    .map((p) => p.id)
+    .filter((id): id is number => id != null)
+  if (idsToDelete.length > 0) {
+    await deleteBatchMutation.mutateAsync(idsToDelete)
   }
-  // Placeholder backend call
-  await deleteProductsPlaceholder(selectedProducts.value)
-  // Clear selection and close dialog
+
   selectedProducts.value = []
   deleteSelectedDialogVisible.value = false
 }
-// Computed entries for rendering tables per category
+
 const categoryEntries = computed<[string, Product[]][]>(() => {
-  if (!products.value) return []
-  return Array.from(products.value.entries()).filter(([, list]) => list && list.length > 0)
+  if (!productsData.value) return []
+  return Array.from(productsData.value.entries()).filter(([, list]) => list && list.length > 0)
 })
 </script>
 
 <template>
-  <div class="ClientsView">
-    <div class="mb-3 flex gap-2">
+  <div class="ProductsView">
+    <div class="mb-3 flex flex-wrap gap-2">
       <Button label="Dodaj produkt" icon="pi pi-plus" @click="openCreateDialog" />
       <Button
         label="Usuń zaznaczone"
@@ -216,6 +179,8 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
         :disabled="!selectedProducts || selectedProducts.length === 0"
       />
     </div>
+
+    <Message v-if="errorMessage" severity="error" class="mb-3">{{ errorMessage }}</Message>
 
     <Dialog
       v-model:visible="createDialogVisible"
@@ -229,9 +194,13 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
           <InputText v-model="newProduct.name" class="w-full" />
         </div>
         <div>
-          <label class="block mb-1">Cena</label>
+          <label class="block mb-1">Opis</label>
+          <Textarea v-model="newProduct.description" rows="3" class="w-full" />
+        </div>
+        <div>
+          <label class="block mb-1">Ilość magazynowa</label>
           <InputNumber
-            v-model="newProduct.price"
+            v-model="newProduct.inventoryQuantity"
             mode="decimal"
             :minFractionDigits="2"
             :maxFractionDigits="2"
@@ -240,8 +209,26 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
           />
         </div>
         <div>
-          <label class="block mb-1">Opis</label>
-          <InputText v-model="newProduct.description" class="w-full" />
+          <label class="block mb-1">Cena zakupu</label>
+          <InputNumber
+            v-model="newProduct.purchasePrice"
+            mode="decimal"
+            :minFractionDigits="2"
+            :maxFractionDigits="2"
+            inputClass="w-full"
+            class="w-full"
+          />
+        </div>
+        <div>
+          <label class="block mb-1">Marża</label>
+          <InputNumber
+            v-model="newProduct.margin"
+            mode="decimal"
+            :minFractionDigits="2"
+            :maxFractionDigits="2"
+            inputClass="w-full"
+            class="w-full"
+          />
         </div>
         <div>
           <label class="block mb-1">Jednostka</label>
@@ -252,14 +239,12 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
           <InputText v-model="newProduct.category" class="w-full" />
         </div>
         <div>
-          <label class="block mb-1">Ilość na stanie</label>
-          <InputNumber
-            v-model="newProduct.inventoryQuantity"
-            mode="decimal"
-            :minFractionDigits="2"
-            :maxFractionDigits="2"
-            class="w-full"
-          />
+          <label class="block mb-1">Data zakupu</label>
+          <DatePicker v-model="newProductPurchaseDate" dateFormat="yy-mm-dd" showIcon class="w-full" />
+        </div>
+        <div class="flex items-center gap-2">
+          <Checkbox v-model="newProduct.isActive" inputId="new-product-active" binary />
+          <label for="new-product-active">Aktywny</label>
         </div>
       </div>
       <template #footer>
@@ -267,7 +252,7 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
         <Button
           label="Zapisz"
           @click="onCreateProduct"
-          :disabled="!newProduct.name || newProduct.price <= 0"
+          :disabled="!newProduct.name || !newProduct.category || newProduct.purchasePrice < 0"
         />
       </template>
     </Dialog>
@@ -296,12 +281,16 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
       </template>
     </Dialog>
 
-    <div v-for="([categoryKey, items], idx) in categoryEntries" :key="categoryKey" class="mb-6">
+    <div v-if="isLoading" class="flex justify-center p-8">
+      <ProgressSpinner />
+    </div>
+    <div v-else v-for="([categoryKey, items]) in categoryEntries" :key="categoryKey" class="mb-6">
       <h3 class="text-lg font-semibold mb-2">{{ categoryKey }}</h3>
       <DataTable
         :value="items"
         dataKey="id"
         editMode="row"
+        size="small"
         v-model:editingRows="editingRows"
         v-model:selection="selectedProducts"
         selectionMode="multiple"
@@ -310,15 +299,13 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
         @row-edit-cancel="(e) => onRowEditCancelFor(categoryKey, e)"
         class="p-datatable-striped p-datatable-gridlines"
       >
-        <Column selectionMode="multiple" headerStyle="width:3rem" :exportable="false"></Column>
+        <Column selectionMode="multiple" headerStyle="width:2.5rem" :exportable="false"></Column>
 
         <Column
           field="name"
           header="Nazwa"
           :sortable="true"
           :editable="true"
-          headerStyle="width:16rem"
-          bodyStyle="width:16rem"
         >
           <template #editor="{ data, field }">
             <InputText v-model="data[field]" class="w-full" />
@@ -326,12 +313,39 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
         </Column>
 
         <Column
-          field="purchasePrice"
-          header="Cena"
+          field="description"
+          header="Opis"
           :sortable="true"
           :editable="true"
-          headerStyle="width:10rem"
-          bodyStyle="width:10rem"
+        >
+          <template #editor="{ data, field }">
+            <Textarea v-model="data[field]" rows="2" class="w-full" />
+          </template>
+        </Column>
+
+        <Column
+          field="inventoryQuantity"
+          header="Ilość magazynowa"
+          :sortable="true"
+          :editable="true"
+        >
+          <template #editor="{ data, field }">
+            <InputNumber
+              v-model="data[field]"
+              mode="decimal"
+              :minFractionDigits="2"
+              :maxFractionDigits="2"
+              inputClass="w-full"
+              class="w-full"
+            />
+          </template>
+        </Column>
+
+        <Column
+          field="purchasePrice"
+          header="Cena zakupu"
+          :sortable="true"
+          :editable="true"
         >
           <template #editor="{ data, field }">
             <InputNumber
@@ -347,12 +361,11 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
 
         <Column
           field="margin"
-          header="Marża (%)"
+          header="Marża"
           :sortable="true"
           :editable="true"
-          headerStyle="width:10rem"
-          bodyStyle="width:10rem"
         >
+          <template #body="{ data }">{{ data.margin }}%</template>
           <template #editor="{ data, field }">
             <InputNumber
               v-model="data[field]"
@@ -366,25 +379,10 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
         </Column>
 
         <Column
-          field="description"
-          header="Opis"
-          :sortable="true"
-          :editable="true"
-          headerStyle="width:28rem"
-          bodyStyle="width:28rem"
-        >
-          <template #editor="{ data, field }">
-            <InputText v-model="data[field]" class="w-full" />
-          </template>
-        </Column>
-
-        <Column
           field="unit"
           header="Jednostka"
           :sortable="true"
           :editable="true"
-          headerStyle="width:10rem"
-          bodyStyle="width:10rem"
         >
           <template #editor="{ data, field }">
             <InputText v-model="data[field]" class="w-full" />
@@ -392,25 +390,29 @@ const categoryEntries = computed<[string, Product[]][]>(() => {
         </Column>
 
         <Column
-          field="inventoryQuantity"
-          header="Ilość na stanie"
+          field="category"
+          header="Kategoria"
           :sortable="true"
           :editable="true"
-          headerStyle="width:10rem"
-          bodyStyle="width:10rem"
         >
           <template #editor="{ data, field }">
-            <InputNumber
-              v-model="data[field]"
-              mode="decimal"
-              :minFractionDigits="2"
-              :maxFractionDigits="2"
-              class="w-full"
-            />
+            <InputText v-model="data[field]" class="w-full" />
           </template>
         </Column>
 
-        <Column :rowEditor="true" headerStyle="width:8rem" bodyStyle="text-align:center" />
+        <Column
+          field="purchaseDate"
+          header="Data zakupu"
+          :sortable="true"
+          :editable="true"
+        >
+          <template #body="{ data }">{{ data.purchaseDate ? formatLocalDate(data.purchaseDate) : '' }}</template>
+          <template #editor="{ data, field }">
+            <InputText v-model="data[field]" placeholder="YYYY-MM-DD" class="w-full" />
+          </template>
+        </Column>
+
+        <Column :rowEditor="true" headerStyle="width:5.5rem" bodyStyle="text-align:center" />
       </DataTable>
     </div>
   </div>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted, watch, computed } from 'vue'
-import { axiosInstance } from '@/main'
+import { computed, ref, shallowRef, watch } from 'vue'
+import ProgressSpinner from 'primevue/progressspinner'
+import { axiosInstance, extractErrorMessage, formatLocalDate } from '@/main.ts'
 
 interface Props {
   productId: number
@@ -11,52 +12,48 @@ type DailyEntry = { price: number; quantity: number }
 
 const props = defineProps<Props>()
 
-// UI state
-const rangeDays = ref<7 | 14 | 30>(props.initialRangeDays ?? 7)
-const loading = ref(false)
-const error = ref<string | null>(null)
-
-// Raw data from backend: map of ISO datetime -> { price, quantity }
+const rangeDays = shallowRef<7 | 14 | 30>(props.initialRangeDays ?? 7)
+const loading = shallowRef(false)
+const error = shallowRef<string | null>(null)
 const rawMap = ref<Record<string, DailyEntry>>({})
+
+let requestSeq = 0
 
 async function fetchData() {
   if (!props.productId && props.productId !== 0) return
+  const currentReq = ++requestSeq
   loading.value = true
   error.value = null
   try {
     const { data } = await axiosInstance.get<Record<string, number | DailyEntry>>(
-      `products/${props.productId}/daily-quantities`
+      `products/${props.productId}/daily-quantities`,
     )
-    // Normalize to {price, quantity}
+    if (currentReq !== requestSeq) return
     const normalized: Record<string, DailyEntry> = {}
     Object.entries(data ?? {}).forEach(([k, v]) => {
       if (typeof v === 'number') {
         normalized[k] = { price: 0, quantity: v }
       } else if (v && typeof v === 'object') {
-        const price = (v as any).price ?? 0
-        const quantity = (v as any).quantity ?? 0
-        normalized[k] = { price, quantity }
+        normalized[k] = {
+          price: Number(v.price ?? 0),
+          quantity: Number(v.quantity ?? 0),
+        }
       }
     })
     rawMap.value = normalized
-  } catch (e: any) {
-    console.error('[DailyQuantitiesChart] Fetch error', e)
-    error.value = e?.message ?? 'Błąd pobierania danych.'
+  } catch (e: unknown) {
+    if (currentReq === requestSeq) {
+      console.error('[DailyQuantitiesChart] Fetch error', e)
+      error.value = extractErrorMessage(e, 'Błąd pobierania danych.')
+    }
   } finally {
-    loading.value = false
+    if (currentReq === requestSeq) {
+      loading.value = false
+    }
   }
 }
 
-onMounted(fetchData)
-watch(() => props.productId, fetchData)
-
-function getDateKey(d: Date): string {
-  // YYYY-MM-DD (local date)
-  const year = d.getFullYear()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
+watch(() => props.productId, fetchData, { immediate: true })
 
 function addDays(d: Date, delta: number): Date {
   const nd = new Date(d)
@@ -64,42 +61,40 @@ function addDays(d: Date, delta: number): Date {
   return nd
 }
 
-// Build per-day aggregates for price and quantity from rawMap (keys are ISO datetimes)
 const series = computed(() => {
   const days = rangeDays.value
-  // Build a list of days ending today (local time)
   const today = new Date()
-  const start = addDays(new Date(today.getFullYear(), today.getMonth(), today.getDate()), -(days - 1))
+  const start = addDays(
+    new Date(today.getFullYear(), today.getMonth(), today.getDate()),
+    -(days - 1),
+  )
 
-  // Aggregate backend entries by local date key
   const byDay: Record<string, DailyEntry> = {}
   for (const [k, v] of Object.entries(rawMap.value)) {
-    const d = new Date(k)
-    if (isNaN(d.getTime())) continue
-    const key = getDateKey(d)
+    const key = formatLocalDate(k)
+    if (!key) continue
     const current = byDay[key] ?? { price: 0, quantity: 0 }
     byDay[key] = {
       price: current.price + (v.price ?? 0),
-      quantity: current.quantity + (v.quantity ?? 0)
+      quantity: current.quantity + (v.quantity ?? 0),
     }
   }
 
   const labels: string[] = []
-  const qtyValues: number[] = []
+  const quantities: number[] = []
   const priceValues: number[] = []
 
   for (let i = 0; i < days; i++) {
     const d = addDays(start, i)
-    const key = getDateKey(d)
+    const key = formatLocalDate(d)
     const entry = byDay[key] ?? { price: 0, quantity: 0 }
-    // label as DD.MM
     const label = `${String(d.getDate()).padStart(2, '0')}.${String(d.getMonth() + 1).padStart(2, '0')}`
     labels.push(label)
-    qtyValues.push(entry.quantity)
+    quantities.push(entry.quantity)
     priceValues.push(entry.price)
   }
 
-  return { labels, qtyValues, priceValues }
+  return { labels, qtyValues: quantities, priceValues }
 })
 
 const chartData = computed(() => ({
@@ -110,28 +105,25 @@ const chartData = computed(() => ({
       label: 'Ilość (szt.)',
       yAxisID: 'yQty',
       data: series.value.qtyValues,
-      backgroundColor: 'rgba(59,130,246,0.4)', // blue-500/40
-      borderColor: 'rgba(59,130,246,1)',
-      borderWidth: 2,
-      borderRadius: 2,
+      backgroundColor: 'rgba(59, 130, 246, 0.5)',
+      borderColor: 'rgba(59, 130, 246, 1)',
+      borderWidth: 1,
+      borderRadius: 4,
     },
     {
       type: 'bar' as const,
       label: 'Cena (PLN)',
       yAxisID: 'yPrice',
       data: series.value.priceValues,
-      borderColor: 'rgba(239,68,68,1)', // red-500
-      backgroundColor: 'rgba(239,68,68,0.2)',
-      borderWidth: 2,
-      tension: 0.25,
-      fill: false,
-      pointRadius: 3,
-      pointHoverRadius: 4,
-    }
-  ]
+      backgroundColor: 'rgba(239, 68, 68, 0.5)',
+      borderColor: 'rgba(239, 68, 68, 1)',
+      borderWidth: 1,
+      borderRadius: 4,
+    },
+  ],
 }))
 
-const chartOptions = computed(() => ({
+const chartOptions = {
   responsive: true,
   maintainAspectRatio: false,
   plugins: {
@@ -143,23 +135,23 @@ const chartOptions = computed(() => ({
       ticks: { autoSkip: true, maxTicksLimit: 15 },
       grid: { display: false },
     },
-    yQty: {
+    yQuantity: {
       beginAtZero: true,
-      position: 'left',
+      position: 'left' as const,
       ticks: { precision: 0 },
-      title: { display: true, text: 'Sztuki' }
+      title: { display: true, text: 'Sztuki' },
     },
     yPrice: {
       beginAtZero: true,
-      position: 'right',
+      position: 'right' as const,
       grid: { drawOnChartArea: false },
       ticks: {
-        callback: (value: any) => `${value} zł`
+        callback: (value: string | number) => `${value} zł`,
       },
-      title: { display: true, text: 'Cena (PLN)' }
-    }
-  }
-}))
+      title: { display: true, text: 'Cena (PLN)' },
+    },
+  },
+}
 
 const rangeOptions = [
   { label: '1 tydzień', value: 7 as const },
@@ -170,25 +162,54 @@ const rangeOptions = [
 
 <template>
   <div class="DailyQuantitiesChart flex flex-col gap-3">
-    <div class="flex items-center gap-2">
-      <span class="text-sm text-gray-600">Zakres:</span>
-      <!-- Using SelectButton from PrimeVue (auto-imported) -->
-      <SelectButton v-model="rangeDays" :options="rangeOptions" optionLabel="label" optionValue="value" />
-      <Button icon="pi pi-refresh" text :loading="loading" @click="fetchData" />
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-sm opacity-75">Zakres:</span>
+        <SelectButton
+          v-model="rangeDays"
+          :options="rangeOptions"
+          optionLabel="label"
+          optionValue="value"
+          size="small"
+        />
+      </div>
+      <Button
+        icon="pi pi-refresh"
+        size="small"
+        outlined
+        :loading="loading"
+        aria-label="Odśwież wykres produktu"
+        @click="fetchData"
+      />
     </div>
 
-    <div v-if="error" class="p-3 border border-red-300 bg-red-50 text-red-700 rounded">
-      {{ error }}
+    <Message v-if="error" severity="error" :closable="false">{{ error }}</Message>
+
+    <div v-if="loading" class="chart-state">
+      <ProgressSpinner />
     </div>
 
-    <div v-if="loading" class="p-3 text-gray-600">Ładowanie danych...</div>
-
-    <div v-else class="h-72">
-      <!-- PrimeVue Chart wraps Chart.js -->
-      <Chart type="bar" :data="chartData" :options="chartOptions" />
+    <div v-else class="chart-wrapper">
+      <Chart type="bar" :data="chartData" :options="chartOptions" class="chart-canvas" />
     </div>
   </div>
 </template>
 
 <style scoped>
+.chart-wrapper {
+  height: 18rem;
+  position: relative;
+}
+
+.chart-canvas {
+  height: 100%;
+  width: 100%;
+}
+
+.chart-state {
+  height: 18rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
 </style>

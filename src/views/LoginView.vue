@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { axiosInstance, type User } from '@/main'
+import { axiosInstance, extractErrorMessage, type LoginRequest, type LoginResponse } from '@/main'
+import { useAdminStore } from '@/stores/adminStore'
 
 const router = useRouter()
+const adminStore = useAdminStore()
 
-// Model based on User interface
-const form = ref<Pick<User, 'username' | 'password'>>({
+const form = ref<LoginRequest>({
   username: '',
-  password: ''
+  password: '',
 })
 
 const loading = ref(false)
@@ -22,18 +23,15 @@ async function onSubmit() {
   }
   loading.value = true
   try {
-    const url = 'auth/login?username=' + form.value.username + '&password=' + form.value.password;
-    // Adjust endpoint according to backend; placeholder below
-    const resp = await axiosInstance.post(url, {
-      username: form.value.username,
-      password: form.value.password
-    })
-    console.log(resp);
-    localStorage.setItem('token', resp.data.token);
-    // On success, redirect to home (or dashboard)
-    //router.push('/')
-  } catch (e: any) {
-    error.value = e?.response?.data?.message || 'Logowanie nie powiodło się.'
+    const resp = await axiosInstance.post<LoginResponse>('auth/login', form.value)
+    adminStore.setAuth(resp.data.token, form.value.username, resp.data.temporaryPassword)
+    if (resp.data.temporaryPassword) {
+      router.push({ name: 'change-password', query: { username: form.value.username, temp: '1' } })
+    } else {
+      router.push('/')
+    }
+  } catch (e: unknown) {
+    error.value = extractErrorMessage(e, 'Logowanie nie powiodło się.')
   } finally {
     loading.value = false
   }

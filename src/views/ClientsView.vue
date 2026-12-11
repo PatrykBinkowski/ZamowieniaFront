@@ -1,25 +1,55 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { storeToRefs } from 'pinia'
-import { axiosInstance, type Client } from '@/main.ts'
-import { useClientStore } from '@/stores/clientStore.ts'
+import { reactive, ref } from 'vue'
+import { useQuery, useMutation, useQueryCache } from '@pinia/colada'
+import { axiosInstance, extractErrorMessage, type Client } from '@/main.ts'
+import ProgressSpinner from 'primevue/progressspinner'
 
-const clientStore = useClientStore()
-const { clients } = storeToRefs(clientStore)
+const queryCache = useQueryCache()
+const errorMessage = ref<string | null>(null)
+
+const { data: clients, isLoading } = useQuery({
+  key: ['clients'],
+  query: async () => {
+    const response = await axiosInstance.get('clients')
+    return response.data as Client[]
+  },
+})
+
+const createMutation = useMutation({
+  mutation: (client: Client) => axiosInstance.post('clients', client),
+  onSuccess: () => {
+    errorMessage.value = null
+    queryCache.invalidateQueries({ key: ['clients'] })
+  },
+  onError: (e) => {
+    errorMessage.value = extractErrorMessage(e, 'Nie udało się utworzyć klienta.')
+  },
+})
+
+const updateMutation = useMutation({
+  mutation: (client: Client) => axiosInstance.put(`clients/${client.id}`, client),
+  onSuccess: () => {
+    errorMessage.value = null
+    queryCache.invalidateQueries({ key: ['clients'] })
+  },
+  onError: (e) => {
+    errorMessage.value = extractErrorMessage(e, 'Nie udało się zaktualizować klienta.')
+  },
+})
+
+const deleteBatchMutation = useMutation({
+  mutation: (ids: number[]) => axiosInstance.delete('clients/bulk-delete', { data: ids }),
+  onSuccess: () => {
+    errorMessage.value = null
+    queryCache.invalidateQueries({ key: ['clients'] })
+  },
+  onError: (e) => {
+    errorMessage.value = extractErrorMessage(e, 'Nie udało się usunąć zaznaczonych klientów.')
+  },
+})
 
 const editingRows = ref<Client[] | undefined>(undefined)
 const clonedClients = reactive<Record<number, Client>>({})
-
-onMounted(async () => {
-  try {
-    const response = await axiosInstance.get('clients')
-    clients.value = response.data as Client[]
-    console.log(clients.value)
-  } catch (e) {
-    console.log('[ClientsView] Failed to fetch clients (placeholder fallback). Error:', e)
-    clients.value = []
-  }
-})
 
 function onRowEditInit(event: any) {
   const data: Client = event.data
@@ -30,10 +60,7 @@ function onRowEditInit(event: any) {
 
 async function onRowEditSave(event: any) {
   const updated: Client = event.newData ?? event.data
-  if (clients.value && typeof event.index === 'number') {
-    clients.value[event.index] = updated
-  }
-  await saveClientPlaceholder(updated)
+  await updateMutation.mutateAsync(updated)
   if (updated.id != null) delete clonedClients[updated.id]
 }
 
@@ -47,14 +74,9 @@ function onRowEditCancel(event: any) {
   }
 }
 
-async function saveClientPlaceholder(client: Client) {
-  // Placeholder for update call, e.g.: await axiosInstance.put(`clients/${client.id}`, client)
-  console.log('[ClientsView] Saving client (placeholder):', client)
-}
-
 // ---- Create Client (Dialog) ----
 const createDialogVisible = ref(false)
-const newClient = reactive<{ companyName: string; email: string; phone: string; street: string; buildingNumber: string; zipCode: string; city: string; nip: string }>({
+const newClient = reactive<Client>({
   companyName: '',
   email: '',
   phone: '',
@@ -62,7 +84,8 @@ const newClient = reactive<{ companyName: string; email: string; phone: string; 
   buildingNumber: '',
   zipCode: '',
   city: '',
-  nip: ''
+  nip: '',
+  isActive: true,
 })
 
 function resetNewClient() {
@@ -74,6 +97,7 @@ function resetNewClient() {
   newClient.zipCode = ''
   newClient.city = ''
   newClient.nip = ''
+  newClient.isActive = true
 }
 
 function openCreateDialog() {
@@ -81,27 +105,8 @@ function openCreateDialog() {
   createDialogVisible.value = true
 }
 
-async function createClientPlaceholder(client: Client) {
-  // Placeholder for create call, e.g.: await axiosInstance.post('clients', client)
-  console.log('[ClientsView] Creating client (placeholder):', client)
-}
-
 async function onCreateClient() {
-  const tempId = -Date.now()
-  const toCreate: Client = {
-    id: tempId,
-    companyName: newClient.companyName,
-    email: newClient.email,
-    phone: newClient.phone,
-    street: newClient.street,
-    buildingNumber: newClient.buildingNumber,
-    zipCode: newClient.zipCode,
-    city: newClient.city,
-    nip: newClient.nip
-  }
-  await createClientPlaceholder(toCreate)
-  if (!clients.value) clients.value = []
-  clients.value.push(toCreate)
+  await createMutation.mutateAsync({ ...newClient })
   createDialogVisible.value = false
   resetNewClient()
 }
@@ -109,27 +114,6 @@ async function onCreateClient() {
 // ---- Delete (single and multi) ----
 const selectedClients = ref<Client[]>([])
 const deleteSelectedDialogVisible = ref(false)
-
-async function deleteClientPlaceholder(client: Client) {
-  // Placeholder for delete call, e.g.: await axiosInstance.delete(`clients/${client.id}`)
-  console.log('[ClientsView] Deleting client (placeholder):', client)
-}
-
-function onDeleteClient(client: Client, index?: number) {
-  if (!clients.value) return
-  if (typeof index === 'number') {
-    clients.value.splice(index, 1)
-  } else {
-    const idx = clients.value.findIndex(c => c.id === client.id)
-    if (idx !== -1) clients.value.splice(idx, 1)
-  }
-  void deleteClientPlaceholder(client)
-}
-
-async function deleteClientsPlaceholder(list: Client[]) {
-  // Placeholder for batch delete call, e.g.: await axiosInstance.post('clients/delete-batch', list.map(c => c.id))
-  console.log('[ClientsView] Deleting selected clients (placeholder):', list)
-}
 
 function openDeleteSelectedDialog() {
   deleteSelectedDialogVisible.value = true
@@ -144,9 +128,12 @@ async function onConfirmDeleteSelected() {
     deleteSelectedDialogVisible.value = false
     return
   }
-  const idsToDelete = new Set(selectedClients.value.map(c => c.id))
-  clients.value = clients.value.filter(c => !idsToDelete.has(c.id))
-  await deleteClientsPlaceholder(selectedClients.value)
+  const idsToDelete = selectedClients.value
+    .map((c) => c.id)
+    .filter((id): id is number => id != null)
+  if (idsToDelete.length > 0) {
+    await deleteBatchMutation.mutateAsync(idsToDelete)
+  }
   selectedClients.value = []
   deleteSelectedDialogVisible.value = false
 }
@@ -154,10 +141,19 @@ async function onConfirmDeleteSelected() {
 
 <template>
   <div class="ClientsView">
-    <div class="mb-3 flex gap-2">
+    <div class="mb-3 flex flex-wrap gap-2">
       <Button label="Dodaj klienta" icon="pi pi-plus" @click="openCreateDialog" />
-      <Button label="Usuń zaznaczone" icon="pi pi-trash" severity="danger" outlined @click="openDeleteSelectedDialog" :disabled="!selectedClients || selectedClients.length === 0" />
+      <Button
+        label="Usuń zaznaczone"
+        icon="pi pi-trash"
+        severity="danger"
+        outlined
+        @click="openDeleteSelectedDialog"
+        :disabled="!selectedClients || selectedClients.length === 0"
+      />
     </div>
+
+    <Message v-if="errorMessage" severity="error" class="mb-3">{{ errorMessage }}</Message>
 
     <Dialog v-model:visible="createDialogVisible" modal header="Nowy klient" :style="{ width: '42rem' }">
       <div class="grid grid-cols-2 gap-3">
@@ -209,15 +205,24 @@ async function onConfirmDeleteSelected() {
       </div>
       <template #footer>
         <Button label="Anuluj" severity="secondary" outlined @click="onCancelDeleteSelected" />
-        <Button label="Usuń" severity="danger" @click="onConfirmDeleteSelected" :disabled="!selectedClients || selectedClients.length === 0" />
+        <Button
+          label="Usuń"
+          severity="danger"
+          @click="onConfirmDeleteSelected"
+          :disabled="!selectedClients || selectedClients.length === 0"
+        />
       </template>
     </Dialog>
 
-    <!-- Single table (no category split) -->
+    <div v-if="isLoading" class="flex justify-center p-8">
+      <ProgressSpinner />
+    </div>
     <DataTable
+      v-else
       :value="clients || []"
       dataKey="id"
       editMode="row"
+      size="small"
       v-model:editingRows="editingRows"
       v-model:selection="selectedClients"
       selectionMode="multiple"
@@ -226,9 +231,9 @@ async function onConfirmDeleteSelected() {
       @row-edit-cancel="onRowEditCancel"
       class="p-datatable-striped p-datatable-gridlines"
     >
-      <Column selectionMode="multiple" headerStyle="width:3rem" :exportable="false"></Column>
+      <Column selectionMode="multiple" headerStyle="width:2.5rem" :exportable="false"></Column>
 
-      <Column field="companyName" header="Nazwa firmy" :sortable="true" :editable="true" headerStyle="width:18rem" bodyStyle="width:18rem" frozen>
+      <Column field="companyName" header="Nazwa firmy" :sortable="true" :editable="true">
         <template #body="slotProps">
           <RouterLink :to="{ name: 'client-details', params: { id: slotProps.data.id } }" class="text-primary-600 hover:underline">
             {{ slotProps.data.companyName }}
@@ -239,49 +244,49 @@ async function onConfirmDeleteSelected() {
         </template>
       </Column>
 
-      <Column field="email" header="E-mail" :sortable="true" :editable="true" headerStyle="width:18rem" bodyStyle="width:18rem">
+      <Column field="email" header="E-mail" :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column field="phone" header="Telefon" :sortable="true" :editable="true" headerStyle="width:12rem" bodyStyle="width:12rem">
+      <Column field="phone" header="Telefon" :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column field="nip" header="NIP" :sortable="true" :editable="true" headerStyle="width:12rem" bodyStyle="width:12rem">
+      <Column field="nip" header="NIP" :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column field="street" header="Ulica" :sortable="true" :editable="true" headerStyle="width:14rem" bodyStyle="width:14rem">
+      <Column field="street" header="Ulica" :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column field="buildingNumber" header="Nr budynku" :sortable="true" :editable="true" headerStyle="width:10rem" bodyStyle="width:10rem">
+      <Column field="buildingNumber" header="Nr bud." :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column field="zipCode" header="Kod" :sortable="true" :editable="true" headerStyle="width:10rem" bodyStyle="width:10rem">
+      <Column field="zipCode" header="Kod" :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column field="city" header="Miasto" :sortable="true" :editable="true" headerStyle="width:12rem" bodyStyle="width:12rem">
+      <Column field="city" header="Miasto" :sortable="true" :editable="true">
         <template #editor="{ data, field }">
           <InputText v-model="data[field]" class="w-full" />
         </template>
       </Column>
 
-      <Column :rowEditor="true" headerStyle="width:8rem" bodyStyle="text-align:center" />
+      <Column :rowEditor="true" headerStyle="width:6rem" bodyStyle="text-align:center" />
     </DataTable>
   </div>
 </template>

@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { axiosInstance, type Client, type Order, type OrderItem, type Product } from '@/main.ts'
-
-interface ClientDetails extends Client {
-  orderRecordList: Order[]
-}
+import {
+  axiosInstance,
+  extractErrorMessage,
+  type Client,
+  type OrderRecord,
+  type OrderRecordDto,
+  OrderStatus,
+} from '@/main.ts'
 
 const route = useRoute()
 const router = useRouter()
@@ -13,7 +16,8 @@ const router = useRouter()
 const clientId = computed(() => Number(route.params.id))
 const loading = ref(true)
 const error = ref<string | null>(null)
-const client = ref<ClientDetails | null>(null)
+const client = ref<Client | null>(null)
+const orders = ref<(OrderRecord | OrderRecordDto)[]>([])
 
 onMounted(async () => {
   await fetchClientDetails(clientId.value)
@@ -23,117 +27,48 @@ async function fetchClientDetails(id: number) {
   loading.value = true
   error.value = null
   try {
-    const response = await axiosInstance.get(`clients/${id}`)
-    client.value = response.data as ClientDetails
-    console.log('[ClientDetailsView] Fetched client details:', client.value)
-  } catch (e) {
-    console.log(
-      '[ClientDetailsView] Failed to fetch client details (placeholder fallback). Error:',
-      e,
-    )
-    const fallbackClient: ClientDetails = {
-      id: 1,
-      companyName: 'Hurtownia Warzywa-Owoce Kowalski',
-      email: 'zamowienia@kowalski-owoce.pl',
-      phone: '601-234-567',
-      street: 'Targowa',
-      buildingNumber: '12',
-      city: 'Warszawa',
-      zipCode: '03-734',
-      nip: '5213456789',
-      orderRecordList: [] as Order[],
+    const [clientResp, ordersResp] = await Promise.all([
+      axiosInstance.get<Client>(`clients/${id}`),
+      axiosInstance.get<OrderRecordDto[]>('orders').catch(() => ({ data: [] as OrderRecordDto[] })),
+    ])
+    client.value = clientResp.data
+    if (clientResp.data.orderRecordList && clientResp.data.orderRecordList.length > 0) {
+      orders.value = clientResp.data.orderRecordList
+    } else {
+      orders.value = (ordersResp.data ?? []).filter((o) => o.clientId === id)
     }
-
-    const order1: Order = {
-      id: 1,
-      client: fallbackClient as Client,
-      orderItemList: [] as OrderItem[],
-      orderDate: new Date('2025-09-12'),
-      deliveryDate: new Date('2025-09-14'),
-      delivered: true,
-      cancelled: false,
-    }
-    const order2: Order = {
-      id: 4,
-      client: fallbackClient as Client,
-      orderItemList: [] as OrderItem[],
-      orderDate: new Date('2025-09-07'),
-      deliveryDate: new Date('2025-09-10'),
-      delivered: true,
-      cancelled: false,
-    }
-
-    // Items for order1
-    const order1Items: OrderItem[] = [
-      {
-        id: 1,
-        order: order1 as Order,
-        quantity: 2,
-        price: 3.49,
-        product: {
-          id: 1,
-          name: 'Jabłka',
-          description: 'Świeże jabłka, odmiana Gala',
-          price: 3.49,
-          unit: 'kg',
-          category: 'Owoce',
-        } as Product,
-      },
-      {
-        id: 2,
-        order: order1 as Order,
-        quantity: 5,
-        price: 2.29,
-        product: {
-          id: 2,
-          name: 'Ziemniaki',
-          description: 'Młode ziemniaki myte',
-          price: 2.29,
-          unit: 'kg',
-          category: 'Warzywa',
-        } as Product,
-      },
-    ]
-
-    // Items for order2
-    const order2Items: OrderItem[] = [
-      {
-        id: 7,
-        order: order2 as Order,
-        quantity: 2,
-        price: 2.49,
-        product: {
-          id: 6,
-          name: 'Cebula',
-          description: 'Cebula żółta',
-          price: 2.49,
-          unit: 'kg',
-          category: 'Warzywa',
-        } as Product,
-      },
-      {
-        id: 8,
-        order: order2 as Order,
-        quantity: 4,
-        price: 4.5,
-        product: {
-          id: 7,
-          name: 'Sałata',
-          description: 'Sałata lodowa',
-          price: 4.5,
-          unit: 'szt',
-          category: 'Warzywa',
-        } as Product,
-      },
-    ]
-
-    order1.orderItemList = order1Items
-    order2.orderItemList = order2Items
-    fallbackClient.orderRecordList = [order1, order2]
-
-    client.value = fallbackClient
+  } catch (e: unknown) {
+    error.value = extractErrorMessage(e, 'Nie udało się pobrać szczegółów klienta.')
   } finally {
     loading.value = false
+  }
+}
+
+function getStatusLabel(status: OrderStatus): string {
+  switch (status) {
+    case OrderStatus.DELIVERED:
+      return 'Dostarczone'
+    case OrderStatus.CONFIRMED:
+      return 'Potwierdzone'
+    case OrderStatus.CANCELLED:
+      return 'Anulowane'
+    case OrderStatus.OPEN:
+    default:
+      return 'Otwarte'
+  }
+}
+
+function getStatusSeverity(status: OrderStatus): string {
+  switch (status) {
+    case OrderStatus.DELIVERED:
+      return 'success'
+    case OrderStatus.CONFIRMED:
+      return 'info'
+    case OrderStatus.CANCELLED:
+      return 'danger'
+    case OrderStatus.OPEN:
+    default:
+      return 'warn'
   }
 }
 
@@ -183,21 +118,24 @@ function goBack() {
 
       <!-- Orders list -->
       <h3 class="text-lg font-semibold mb-2">Zamówienia</h3>
-      <div v-if="!client.orderRecordList || client.orderRecordList.length === 0">
+      <div v-if="orders.length === 0">
         <Message severity="info">Ten klient nie ma jeszcze żadnych zamówień.</Message>
       </div>
 
       <div v-else class="flex flex-col gap-3">
-        <Card v-for="order in client.orderRecordList" :key="order.id!!">
-          <template #title> Zamówienie #{{ order.id }} </template>
+        <Card v-for="order in orders" :key="order.id!">
+          <template #title>
+            <RouterLink :to="{ name: 'order-edit', params: { id: order.id } }" class="hover:underline">
+              Zamówienie #{{ order.id }}
+            </RouterLink>
+          </template>
           <template #subtitle>
             Data zamówienia: {{ order.orderDate }} | Dostawa: {{ order.deliveryDate }}
             <Tag
-              :value="order.delivered ? 'Dostarczone' : 'W realizacji'"
-              :severity="order.delivered ? 'success' : 'warning'"
+              :value="getStatusLabel(order.status)"
+              :severity="getStatusSeverity(order.status)"
               class="ml-2"
             />
-            <Tag v-if="order.cancelled" value="Anulowane" severity="danger" class="ml-2" />
           </template>
           <template #content>
             <DataTable
@@ -211,7 +149,7 @@ function goBack() {
               <Column field="price" header="Cena (zł)" />
               <Column header="Wartość (zł)">
                 <template #body="{ data }">
-                  {{ data.quantity * data.price }}
+                  {{ (data.quantity * data.price).toFixed(2) }}
                 </template>
               </Column>
             </DataTable>
